@@ -1,0 +1,96 @@
+name: ShopCalc CI - FA23-BSE-193
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Test and Build ShopCalc
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '17'
+          cache: maven
+
+      - name: Display student and build information
+        run: |
+          echo "Student Name: Usva Iqbal"
+          echo "Registration Number: FA23-BSE-193"
+          echo "Application: ShopCalc"
+          echo "Workflow Run: ${{ github.run_number }}"
+          echo "Commit: ${{ github.sha }}"
+          date -u
+          java -version
+          mvn -version
+
+      - name: Run Maven JUnit tests
+        run: mvn -B clean test
+
+      - name: Package application JAR
+        run: mvn -B package -DskipTests
+
+      - name: Verify generated JAR
+        run: |
+          ls -lh target/
+          test -f target/shopcalc-1.0.jar
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Docker image for AMD64 and ARM64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: shopcalc-193:${{ github.run_number }}
+          outputs: type=oci,dest=/tmp/shopcalc-193.tar
+
+      - name: Verify multi-platform image
+        run: |
+          echo "Docker image archive"
+          ls -lh /tmp/shopcalc-193.tar
+          tar -xOf /tmp/shopcalc-193.tar index.json \
+            | jq -r '.manifests[].platform |
+              select(.os == "linux") |
+              "\(.os)/\(.architecture)"' \
+            | tee /tmp/platforms.txt
+          grep -Fxq "linux/amd64" /tmp/platforms.txt
+          grep -Fxq "linux/arm64" /tmp/platforms.txt
+          echo "Both required platforms verified."
+
+      - name: CI success message
+        if: success()
+        run: |
+          echo "===================================="
+          echo "SHOPCALC CI SUCCESSFUL"
+          echo "FA23-BSE-193"
+          echo "Maven tests passed"
+          echo "JAR packaged successfully"
+          echo "AMD64 and ARM64 builds successful"
+          echo "===================================="
+
+      - name: CI failure message
+        if: failure()
+        run: |
+          echo "===================================="
+          echo "SHOPCALC CI FAILED"
+          echo "Check the failed workflow step."
+          echo "===================================="
