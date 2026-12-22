@@ -1,0 +1,161 @@
+---
+- name: Monitor ShopCalc on FA23-BSE-193
+  hosts: monitoring
+  become: true
+  gather_facts: true
+  vars:
+    scrape_interval: 15s
+    cpu_threshold: 65
+    targets:
+      - { job: node_exporter, address: "127.0.0.1:9100", path: /metrics }
+      - { job: shopcalc, address: "127.0.0.1:8193", path: /metrics }
+    releases:
+      - name: prometheus
+        version: "3.13.7"
+        sha256: 69b8fa6c5edd912da5f5ad1d8a89520c325cd859a0838b30bf98621e593dac89
+      - name: node_exporter
+        version: "1.13.1"
+        sha256: 5c00c5234f1ee45900b25539a5a0ab82146a098c15c16a4ec3bc855b597a6477
+  tasks:
+    - name: Check target platform
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'localhost'
+          - ansible_architecture == 'x86_64'
+          - ansible_service_mgr == 'systemd'
+
+    - name: Create service groups
+      ansible.builtin.group:
+        name: "{{ item.name }}"
+        system: true
+      loop: "{{ releases }}"
+
+    - name: Create unprivileged service users
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        group: "{{ item.name }}"
+        shell: /sbin/nologin
+        system: true
+        create_home: false
+      loop: "{{ releases }}"
+
+    - name: Prepare configuration, data and download directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/prometheus, owner: root, group: prometheus, mode: '0750' }
+        - { path: /var/lib/prometheus, owner: prometheus, group: prometheus, mode: '0750' }
+        - { path: /opt/shopcalc-monitoring, owner: root, group: root, mode: '0755' }
+        - { path: /usr/local/bin, owner: root, group: root, mode: '0755' }
+
+    - name: Download and verify official Linux AMD64 releases
+      ansible.builtin.get_url:
+        url: "https://github.com/prometheus/{{ item.name }}/releases/download/v{{ item.version }}/{{ item.name }}-{{ item.version }}.linux-amd64.tar.gz"
+        dest: "/opt/shopcalc-monitoring/{{ item.name }}-{{ item.version }}.tar.gz"
+        checksum: "sha256:{{ item.sha256 }}"
+        mode: '0644'
+        timeout: 120
+      loop: "{{ releases }}"
+      retries: 3
+      delay: 5
+      register: download
+      until: download is succeeded
+
+    - name: Extract each release once
+      ansible.builtin.unarchive:
+        src: "/opt/shopcalc-monitoring/{{ item.name }}-{{ item.version }}.tar.gz"
+        dest: /opt/shopcalc-monitoring
+        remote_src: true
+        creates: "/opt/shopcalc-monitoring/{{ item.name }}-{{ item.version }}.linux-amd64/{{ item.name }}"
+      loop: "{{ releases }}"
+
+    - name: Install Prometheus and promtool
+      ansible.builtin.copy:
+        src: "/opt/shopcalc-monitoring/prometheus-{{ releases[0].version }}.linux-amd64/{{ item }}"
+        dest: "/usr/local/bin/{{ item }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0755'
+      loop: [prometheus, promtool]
+      notify: Restart Prometheus
+
+    - name: Install Node Exporter
+      ansible.builtin.copy:
+        src: "/opt/shopcalc-monitoring/node_exporter-{{ releases[1].version }}.linux-amd64/node_exporter"
+        dest: /usr/local/bin/node_exporter
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0755'
+      notify: Restart Node Exporter
+
+    - name: Validate alert rules before replacing the installed rules
+      ansible.builtin.template:
+        src: alerts.yml.j2
+        dest: /etc/prometheus/alerts.yml
+        owner: root
+        group: prometheus
+        mode: '0640'
+        validate: /usr/local/bin/promtool check rules %s
+      notify: Restart Prometheus
+
+    - name: Validate Prometheus configuration before installation
+      ansible.builtin.template:
+        src: prometheus.yml.j2
+        dest: /etc/prometheus/prometheus.yml
+        owner: root
+        group: prometheus
+        mode: '0640'
+        validate: /usr/local/bin/promtool check config %s
+      notify: Restart Prometheus
+
+    - name: Install Node Exporter unit
+      ansible.builtin.template:
+        src: node_exporter.service.j2
+        dest: /etc/systemd/system/node_exporter.service
+        mode: '0644'
+      notify: Restart Node Exporter
+
+    - name: Install Prometheus unit
+      ansible.builtin.template:
+        src: prometheus.service.j2
+        dest: /etc/systemd/system/prometheus.service
+        mode: '0644'
+      notify: Restart Prometheus
+
+    - name: Apply pending configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable services and repair stopped services
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [node_exporter, prometheus]
+
+    - name: Wait for Prometheus readiness
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/-/ready
+        use_proxy: false
+      register: ready
+      until: ready.status == 200
+      retries: 30
+      delay: 2
+
+  handlers:
+    - name: Restart Node Exporter
+      ansible.builtin.systemd:
+        name: node_exporter
+        daemon_reload: true
+        state: restarted
+
+    - name: Restart Prometheus
+      ansible.builtin.systemd:
+        name: prometheus
+        daemon_reload: true
+        state: restarted
