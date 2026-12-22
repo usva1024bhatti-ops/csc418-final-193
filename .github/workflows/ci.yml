@@ -25,13 +25,12 @@ jobs:
           java-version: '17'
           cache: maven
 
-      - name: Display student and build information
+      - name: Display student information
         run: |
-          echo "Student Name: Usva Iqbal"
-          echo "Registration Number: FA23-BSE-193"
+          echo "Student: Usva Iqbal"
+          echo "Registration: FA23-BSE-193"
           echo "Application: ShopCalc"
-          echo "Workflow Run: ${{ github.run_number }}"
-          echo "Commit: ${{ github.sha }}"
+          echo "Run Number: ${{ github.run_number }}"
           date -u
           java -version
           mvn -version
@@ -53,7 +52,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Build Docker image for AMD64 and ARM64
+      - name: Build AMD64 and ARM64 Docker images
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -63,34 +62,51 @@ jobs:
           tags: shopcalc-193:${{ github.run_number }}
           outputs: type=oci,dest=/tmp/shopcalc-193.tar
 
-      - name: Verify multi-platform image
+      - name: Verify multi-platform Docker image
+        shell: python
         run: |
-          echo "Docker image archive"
-          ls -lh /tmp/shopcalc-193.tar
-          tar -xOf /tmp/shopcalc-193.tar index.json \
-            | jq -r '.manifests[].platform |
-              select(.os == "linux") |
-              "\(.os)/\(.architecture)"' \
-            | tee /tmp/platforms.txt
-          grep -Fxq "linux/amd64" /tmp/platforms.txt
-          grep -Fxq "linux/arm64" /tmp/platforms.txt
-          echo "Both required platforms verified."
+          import json, tarfile
+
+          with tarfile.open("/tmp/shopcalc-193.tar") as archive:
+              def blob(ref):
+                  path = "blobs/" + ref["digest"].replace(":", "/")
+                  return json.load(archive.extractfile(path))
+
+              def platforms(index):
+                  for ref in index["manifests"]:
+                      item = blob(ref)
+                      if "manifests" in item:
+                          yield from platforms(item)
+                      elif "config" in item:
+                          cfg = blob(item["config"])
+                          if cfg.get("os") == "linux":
+                              yield "linux/" + cfg["architecture"]
+
+              found = set(platforms(json.load(archive.extractfile("index.json"))))
+              print(*sorted(found), sep="\n")
+
+              missing = {"linux/amd64", "linux/arm64"} - found
+
+              if missing:
+                  raise SystemExit(f"Missing platforms: {missing}")
+
+              print("Both required platforms verified.")
 
       - name: CI success message
         if: success()
         run: |
-          echo "===================================="
+          echo "================================"
           echo "SHOPCALC CI SUCCESSFUL"
-          echo "FA23-BSE-193"
-          echo "Maven tests passed"
-          echo "JAR packaged successfully"
-          echo "AMD64 and ARM64 builds successful"
-          echo "===================================="
+          echo "Student: Usva Iqbal"
+          echo "Registration: FA23-BSE-193"
+          echo "Maven Tests: PASSED"
+          echo "JAR Packaging: PASSED"
+          echo "AMD64 Build: PASSED"
+          echo "ARM64 Build: PASSED"
+          echo "================================"
 
       - name: CI failure message
         if: failure()
         run: |
-          echo "===================================="
           echo "SHOPCALC CI FAILED"
           echo "Check the failed workflow step."
-          echo "===================================="
